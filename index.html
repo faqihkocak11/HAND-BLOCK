@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Hand Tracking Block Game - FaqihMc</title>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+
+    <style>
+        :root {
+            --primary: #00f2ff;
+            --secondary: #7000ff;
+            --bg: #0f172a;
+        }
+
+        body, html {
+            margin: 0; padding: 0;
+            width: 100%; height: 100%;
+            overflow: hidden;
+            background-color: var(--bg);
+            font-family: 'Segoe UI', sans-serif;
+            color: white;
+        }
+
+        #game-container {
+            position: relative;
+            width: 100vw; height: 100vh;
+            display: flex; justify-content: center; align-items: center;
+        }
+
+        canvas {
+            background: radial-gradient(circle, #1e293b 0%, #0f172a 100%);
+            display: block;
+        }
+
+        #ui-layer {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            pointer-events: none;
+        }
+
+        .stats {
+            padding: 20px;
+            display: flex; justify-content: space-between;
+            font-weight: bold; font-size: 1.2rem;
+            text-shadow: 0 0 10px rgba(0,242,255,0.5);
+        }
+
+        .overlay {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            background: rgba(15, 23, 42, 0.9);
+            display: flex; flex-direction: column;
+            justify-content: center; align-items: center;
+            text-align: center;
+            pointer-events: auto;
+            z-index: 10;
+        }
+
+        h1 { font-size: 2.5rem; margin-bottom: 10px; color: var(--primary); letter-spacing: 3px; }
+        .red { color: #ff4757; }
+
+        button {
+            padding: 15px 40px;
+            font-size: 1.1rem;
+            background: linear-gradient(45deg, var(--primary), var(--secondary));
+            border: none; border-radius: 30px;
+            color: white; cursor: pointer;
+            margin-top: 20px;
+            box-shadow: 0 0 20px rgba(112, 0, 255, 0.4);
+        }
+
+        select {
+            margin-top: 15px;
+            padding: 10px;
+            background: #1e293b;
+            color: white;
+            border: 1px solid var(--primary);
+            border-radius: 8px;
+        }
+
+        #status-bar {
+            position: absolute;
+            bottom: 10px;
+            width: 100%;
+            text-align: center;
+            font-size: 0.8rem;
+            opacity: 0.6;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="game-container">
+        <canvas id="gameCanvas"></canvas>
+        <video id="input_video" style="display:none;"></video>
+        
+        <div id="ui-layer">
+            <div class="stats">
+                <span id="scoreText">Score: 0</span>
+                <span id="speedText">Speed: 1x</span>
+            </div>
+
+            <div id="start-screen" class="overlay">
+                <h1>HAND BLOCK</h1>
+                <p>Gerakkan tangan untuk menangkap balok!</p>
+                <select id="cameraSelect">
+                    <option value="user">Kamera Depan</option>
+                    <option value="environment">Kamera Belakang</option>
+                </select>
+                <button id="startBtn">START GAME</button>
+            </div>
+
+            <div id="game-over-screen" class="overlay" style="display:none;">
+                <h1 class="red">GAME OVER</h1>
+                <p id="finalScore">Score: 0</p>
+                <button id="restartBtn">COBA LAGI</button>
+            </div>
+        </div>
+        <div id="status-bar">Status: Memuat AI...</div>
+    </div>
+
+    <script>
+        const videoElement = document.getElementById('input_video');
+        const canvasElement = document.getElementById('gameCanvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const scoreText = document.getElementById('scoreText');
+        const statusBar = document.getElementById('status-bar');
+        const startScreen = document.getElementById('start-screen');
+        const gameOverScreen = document.getElementById('game-over-screen');
+
+        let score = 0;
+        let gameActive = false;
+        let handX = 0;
+        let blocks = [];
+        let blockSpeed = 3;
+        let lastBlockTime = 0;
+        let paddleWidth = 0;
+        let cameraInstance = null;
+
+        function resize() {
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+            paddleWidth = canvasElement.width * 0.3;
+            handX = canvasElement.width / 2;
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        // Audio Synth
+        function playBeep(freq, type = 'sine') {
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = type;
+            osc.frequency.setValueAtTime(freq, ctx.currentTime);
+            gain.gain.setValueAtTime(0.1, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.1);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.1);
+        }
+
+        class Block {
+            constructor() {
+                this.size = Math.random() * 20 + 30;
+                this.x = Math.random() * (canvasElement.width - this.size);
+                this.y = -this.size;
+                this.color = `hsl(${Math.random() * 360}, 80%, 60%)`;
+            }
+            draw() {
+                canvasCtx.shadowBlur = 15;
+                canvasCtx.shadowColor = this.color;
+                canvasCtx.fillStyle = this.color;
+                canvasCtx.beginPath();
+                canvasCtx.roundRect(this.x, this.y, this.size, this.size, 8);
+                canvasCtx.fill();
+                canvasCtx.shadowBlur = 0;
+            }
+        }
+
+        const hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 0,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults((results) => {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmark = results.multiHandLandmarks[0][9]; 
+                // Interpolasi smooth
+                const targetX = (1 - landmark.x) * canvasElement.width;
+                handX += (targetX - handX) * 0.2; 
+                statusBar.innerText = "🎮 Hand Detected";
+            } else {
+                statusBar.innerText = "❌ Hand Not Found";
+            }
+        });
+
+        function spawnBlock() {
+            const now = Date.now();
+            if (now - lastBlockTime > Math.max(600, 1500 - (score * 20))) {
+                blocks.push(new Block());
+                lastBlockTime = now;
+            }
+        }
+
+        function gameLoop() {
+            if (!gameActive) return;
+
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+            // Draw Paddle
+            canvasCtx.fillStyle = '#00f2ff';
+            canvasCtx.shadowBlur = 20;
+            canvasCtx.shadowColor = '#00f2ff';
+            canvasCtx.beginPath();
+            canvasCtx.roundRect(handX - paddleWidth/2, canvasElement.height - 60, paddleWidth, 25, 12);
+            canvasCtx.fill();
+            canvasCtx.shadowBlur = 0;
+
+            spawnBlock();
+
+            for (let i = blocks.length - 1; i >= 0; i--) {
+                const b = blocks[i];
+                b.y += blockSpeed;
+                b.draw();
+
+                // Tabrakan
+                if (b.y + b.size > canvasElement.height - 60 &&
+                    b.x + b.size > handX - paddleWidth/2 &&
+                    b.x < handX + paddleWidth/2) {
+                    blocks.splice(i, 1);
+                    score++;
+                    scoreText.innerText = `Score: ${score}`;
+                    blockSpeed += 0.05;
+                    document.getElementById('speedText').innerText = `Speed: ${blockSpeed.toFixed(1)}x`;
+                    playBeep(400 + (score * 10));
+                    continue;
+                }
+
+                // Game Over
+                if (b.y > canvasElement.height) {
+                    gameActive = false;
+                    playBeep(100, 'sawtooth');
+                    gameOverScreen.style.display = 'flex';
+                    document.getElementById('finalScore').innerText = `Score: ${score}`;
+                }
+            }
+
+            requestAnimationFrame(gameLoop);
+        }
+
+        async function initCamera() {
+            const mode = document.getElementById('cameraSelect').value;
+            if (cameraInstance) await cameraInstance.stop();
+
+            cameraInstance = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 640, height: 480,
+                facingMode: mode
+            });
+            cameraInstance.start();
+            statusBar.innerText = "Kamera Aktif. Klik Start!";
+        }
+
+        document.getElementById('startBtn').onclick = () => {
+            startScreen.style.display = 'none';
+            score = 0;
+            blocks = [];
+            blockSpeed = 3;
+            gameActive = true;
+            gameLoop();
+        };
+
+        document.getElementById('restartBtn').onclick = () => {
+            gameOverScreen.style.display = 'none';
+            score = 0;
+            blocks = [];
+            blockSpeed = 3;
+            gameActive = true;
+            gameLoop();
+        };
+
+        document.getElementById('cameraSelect').onchange = initCamera;
+
+        // Start initial camera
+        initCamera();
+    </script>
+</body>
+</html>
